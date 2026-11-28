@@ -2,6 +2,45 @@
 
 ## [Unreleased]
 
+### Added — assembly labels on `check_boundary` / `check_access`: `fragment_tags`, `compartment`, `session_id`
+- `check_boundary`, `acheck_boundary`, `check_access` and `acheck_access` take
+  three new keyword-only arguments. They are declared parameters, not
+  `**kwargs`, so `inspect.signature(client.check_boundary).parameters` lists
+  them:
+  - `fragment_tags` — a list (or tuple) of value-free labels the caller derives
+    from the request's input evidence: at most 32, each matching
+    `^[a-z_]+:[A-Za-z0-9._-]{1,64}$`. Vocabulary: `comp:<compartment id>`
+    (opaque ids only, never names), `tier:T0` .. `tier:T3`, `sensitive:<c>`,
+    `brain:<route>`. The `held:` and `advisory:` prefixes are reserved for the
+    server.
+  - `compartment` — the compartment the output of the request goes to (its
+    audience): an opaque compartment id, or `"public"` for the public web. Not
+    sent for internal destinations. Requires `session_id`.
+  - `session_id` — the id of the assembly candidate the request belongs to,
+    1-128 of `A-Z a-z 0-9 . _ : -`. Use one id for every request of one
+    candidate; the server scopes it to the authenticated principal.
+- Each is sent as a top-level body field only when set. A call without them
+  (or with all three `None`) sends the same bytes as 0.11.0.
+- The shapes are checked before the wire. A malformed value raises
+  `AegisValidationError` (a `ValueError`) with code
+  `aegis.boundary.assemblyFieldInvalid`; nothing is sent, and the refused
+  value is not echoed in the message.
+- Labels can only add. The server joins the caller's tags with what it derives
+  itself and with what the session has already accumulated, so leaving a tag
+  out does not remove it. Whether an audience may receive the accumulated label
+  is decided by the server.
+- This lands the request-side `session_id` / `fragment_tags` that 0.11.0
+  deferred, now with `compartment`. They take effect only against an Aegis Core
+  whose flat `check-boundary` / `check-access` wire accepts them; a server that
+  predates them drops them silently and decides without them.
+- `aegis_trust.client.FRAGMENT_TAGS_MAX` (32) is exported.
+
+### Security — dependency advisories (lock files only)
+- `python/uv.lock`: certifi 2026.11.20 (PYSEC-2026-4320), msgpack 1.2.4
+  (CVE-2026-114613) and filelock 4.3.2 (4.1.0 on Python 3.10, the newest that
+  supports it) for the CVE-2026-1129xx series. All are transitive development
+  dependencies (pip-audit's cache); no runtime dependency range changed.
+
 ### Changed (breaking) — MCP proxy: approved interface only, the proxy's own progress numbers, argument rules
 - **Interface metadata is relayed only as the operator approved it.** `--interface-pins <file>` holds the
   approved (projected) `initialize` and listing entries. An entry the server's projected entry equals is

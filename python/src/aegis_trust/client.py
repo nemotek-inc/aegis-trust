@@ -11,6 +11,7 @@ import copy
 import gc
 import logging
 import os
+import re
 import time
 import warnings
 from typing import Any, Callable, Coroutine, Literal
@@ -108,6 +109,112 @@ def _ensure_boundary_ok(resp: httpx.Response, capability: str | None) -> None:
             status=501,
         )
     _ensure_ok(resp, "check-boundary")
+
+
+# ── assembly labels on the flat wire: fragment_tags / compartment / session_id ──
+# Shared by /check-boundary and /check-access. All three are OPTIONAL and sent
+# ONLY when set (not None), so a call without them produces a byte-identical
+# body. The server refuses a malformed value with 422 rather than dropping it;
+# the SDK applies the same shape rules here, before the wire, so a value that
+# cannot be accepted fails locally with a coded error and nothing is sent.
+#
+# The SDK checks SHAPE only. What the labels mean (how tags accumulate per
+# session, whether an audience may receive the accumulated label) is decided
+# server-side; a caller can only ever add labels, never remove ones the server
+# already holds for the session.
+FRAGMENT_TAGS_MAX = 32
+"""Most ``fragment_tags`` one request may carry."""
+
+_FRAGMENT_TAG_RE = re.compile(r"[a-z_]+:[A-Za-z0-9._-]{1,64}")
+# Prefixes the server sets itself; a caller-supplied tag carrying one is refused.
+_FRAGMENT_TAG_RESERVED_PREFIXES = frozenset({"held", "advisory"})
+# A compartment id becomes the tag ``comp:<compartment>`` server-side, so it has
+# the shape of a tag value (``public`` is the reserved public audience).
+_COMPARTMENT_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+_SESSION_ID_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+_ASSEMBLY_FIELD_CODE = "aegis.boundary.assemblyFieldInvalid"
+
+
+def _assembly_field_error(endpoint: str, detail: str) -> AegisValidationError:
+    # The offending value is deliberately NOT echoed: tags are value-free
+    # labels, and a malformed one may be exactly the value that should not
+    # reach a log.
+    return AegisValidationError(
+        f"{endpoint}: {detail}. Nothing was sent.",
+        code=_ASSEMBLY_FIELD_CODE,
+        remediation=(
+            "Fix the field and retry. fragment_tags: a list of at most "
+            f"{FRAGMENT_TAGS_MAX} strings shaped prefix:value (prefix a-z and _, "
+            "value 1-64 of A-Z a-z 0-9 . _ -), no held: or advisory: prefix. "
+            "compartment: 1-64 of A-Z a-z 0-9 . _ - (an opaque id, or public), "
+            "and only together with session_id. session_id: 1-128 of "
+            "A-Z a-z 0-9 . _ : -."
+        ),
+        docs_url=aegis_docs_url(_ASSEMBLY_FIELD_CODE),
+    )
+
+
+def _assembly_fields(
+    endpoint: str,
+    fragment_tags: list[str] | tuple[str, ...] | None,
+    compartment: str | None,
+    session_id: str | None,
+) -> dict[str, Any]:
+    """Validate the three assembly-label fields and return the ones to send.
+
+    Returns only the fields that are not ``None``; an all-``None`` call returns
+    ``{}`` so the request body is byte-identical to one built without them.
+    Raises :class:`AegisValidationError` (a :class:`ValueError`) on any shape
+    the server would refuse.
+    """
+    out: dict[str, Any] = {}
+    if fragment_tags is not None:
+        if not isinstance(fragment_tags, (list, tuple)):
+            raise _assembly_field_error(
+                endpoint, "fragment_tags must be a list of strings"
+            )
+        if len(fragment_tags) > FRAGMENT_TAGS_MAX:
+            raise _assembly_field_error(
+                endpoint,
+                f"fragment_tags has {len(fragment_tags)} entries; "
+                f"at most {FRAGMENT_TAGS_MAX} are accepted",
+            )
+        for i, tag in enumerate(fragment_tags):
+            if not isinstance(tag, str) or _FRAGMENT_TAG_RE.fullmatch(tag) is None:
+                raise _assembly_field_error(
+                    endpoint,
+                    f"fragment_tags[{i}] is not shaped prefix:value",
+                )
+            if tag.split(":", 1)[0] in _FRAGMENT_TAG_RESERVED_PREFIXES:
+                raise _assembly_field_error(
+                    endpoint,
+                    f"fragment_tags[{i}] uses a reserved prefix (held: / advisory: "
+                    "are set by the server)",
+                )
+        out["fragment_tags"] = list(fragment_tags)
+    if compartment is not None:
+        if not isinstance(compartment, str) or (
+            _COMPARTMENT_RE.fullmatch(compartment) is None
+        ):
+            raise _assembly_field_error(
+                endpoint, "compartment is not an opaque compartment id or public"
+            )
+        if session_id is None:
+            raise _assembly_field_error(
+                endpoint,
+                "compartment requires session_id (the audience is judged "
+                "against the session's accumulated label)",
+            )
+        out["compartment"] = compartment
+    if session_id is not None:
+        if not isinstance(session_id, str) or (
+            _SESSION_ID_RE.fullmatch(session_id) is None
+        ):
+            raise _assembly_field_error(
+                endpoint, "session_id is not 1-128 of A-Z a-z 0-9 . _ : -"
+            )
+        out["session_id"] = session_id
+    return out
 
 
 def _ingest_error(detail: str) -> AegisIngestError:
@@ -792,7 +899,13 @@ class AegisClient:
 
     @staticmethod
     def _check_access_body(
-        purpose: str, scope: list[str], tool_name: str = "shielded_call"
+        purpose: str,
+        scope: list[str],
+        tool_name: str = "shielded_call",
+        *,
+        fragment_tags: list[str] | tuple[str, ...] | None = None,
+        compartment: str | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         """Build the ``/check-access`` request body.
 
@@ -831,29 +944,72 @@ class AegisClient:
         an audit LABEL only (it does not affect the allow/deny decision — that is
         JWT subject + purpose + scope). (Found by the S015 live SDK<->gateway
         e2e; same class as the Doctor-v1 ``agent_id`` always-BLOCK bug.)
+
+        ``fragment_tags`` / ``compartment`` / ``session_id`` carry the same
+        contract as on :meth:`_check_boundary_body` (top-level, only when set,
+        shape-checked before the wire).
         """
+        assembly = _assembly_fields(
+            "check-access", fragment_tags, compartment, session_id
+        )
         body: dict[str, Any] = {
             "purpose": purpose,
             "tool_name": tool_name or "shielded_call",
         }
         if len(scope) == 1:
             body["scope"] = scope[0]
+        body.update(assembly)
         return body
 
-    def check_access(self, purpose: str, scope: list[str]) -> dict[str, Any]:
-        """Check access permission via the Aegis enterprise backend."""
+    def check_access(
+        self,
+        purpose: str,
+        scope: list[str],
+        *,
+        fragment_tags: list[str] | tuple[str, ...] | None = None,
+        compartment: str | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Check access permission via the Aegis enterprise backend.
+
+        ``fragment_tags``, ``compartment`` and ``session_id`` are the optional
+        assembly labels described on :meth:`check_boundary`: sent as top-level
+        fields only when set (an all-unset call is byte-identical to before),
+        and a malformed value raises :class:`AegisValidationError`
+        (``aegis.boundary.assemblyFieldInvalid``) without sending anything.
+        """
         resp = self._get_httpx().post(
             "/check-access",
-            json=self._check_access_body(purpose, scope),
+            json=self._check_access_body(
+                purpose,
+                scope,
+                fragment_tags=fragment_tags,
+                compartment=compartment,
+                session_id=session_id,
+            ),
         )
         _ensure_ok(resp, "check-access")
         return resp.json()
 
-    async def acheck_access(self, purpose: str, scope: list[str]) -> dict[str, Any]:
-        """Async variant of :meth:`check_access`."""
+    async def acheck_access(
+        self,
+        purpose: str,
+        scope: list[str],
+        *,
+        fragment_tags: list[str] | tuple[str, ...] | None = None,
+        compartment: str | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Async variant of :meth:`check_access` (same assembly-label contract)."""
         resp = await self._get_async_httpx().post(
             "/check-access",
-            json=self._check_access_body(purpose, scope),
+            json=self._check_access_body(
+                purpose,
+                scope,
+                fragment_tags=fragment_tags,
+                compartment=compartment,
+                session_id=session_id,
+            ),
         )
         _ensure_ok(resp, "check-access")
         return resp.json()
@@ -875,8 +1031,40 @@ class AegisClient:
         synthetic: bool | None = None,
         capability: str | None | _Unset = _UNSET,
         action: str | None = None,
+        fragment_tags: list[str] | tuple[str, ...] | None = None,
+        compartment: str | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         """Build the ``/check-boundary`` request body.
+
+        ``fragment_tags``, ``compartment`` and ``session_id`` are the OPTIONAL
+        assembly labels. Each is sent as a top-level field ONLY when set, so a
+        call without them is byte-identical to before. They are shape-checked
+        here, before anything else, and a malformed value raises
+        :class:`AegisValidationError` (``aegis.boundary.assemblyFieldInvalid``)
+        with nothing sent:
+
+        - ``fragment_tags``: value-free labels the caller derives from its
+          input evidence, at most :data:`FRAGMENT_TAGS_MAX`, each
+          ``prefix:value`` (``^[a-z_]+:[A-Za-z0-9._-]{1,64}$``). The
+          ``held:`` and ``advisory:`` prefixes are reserved for the server.
+          Vocabulary: ``comp:<compartment id>``, ``tier:T0`` .. ``tier:T3``,
+          ``sensitive:<c>``, ``brain:<route>``. Tags can only ADD to what the
+          server already derives and accumulates; leaving one out does not
+          remove it.
+        - ``compartment``: the compartment the OUTPUT of this request goes to
+          (its audience): an opaque compartment id, or ``"public"`` for the
+          public web. Not sent for internal destinations. Requires
+          ``session_id``.
+        - ``session_id``: the id of the assembly candidate this request belongs
+          to (1-128 of ``A-Z a-z 0-9 . _ : -``). The server scopes it to the
+          authenticated principal; use the same id for every request of one
+          candidate.
+
+        Whether an audience may receive the session's accumulated label is
+        decided server-side. A server whose flat wire predates the fields
+        drops them silently and decides without them, so rely on them only
+        against a deployment that accepts them.
 
         ``action`` declares what the caller will DO at ``destination``:
         ``"read"`` or ``"write"``. It is sent verbatim as top-level ``action``
@@ -919,6 +1107,9 @@ class AegisClient:
         refused 422 by the server-side flat-wire handler, precisely so a token in
         the wrong shape is never silently dropped and answered at full width.
         """
+        assembly = _assembly_fields(
+            "check-boundary", fragment_tags, compartment, session_id
+        )
         body: dict[str, Any] = {"purpose": purpose, "scope": list(scope)}
         if destination is not None:
             body["destination"] = destination
@@ -938,6 +1129,7 @@ class AegisClient:
             body["synthetic"] = synthetic
         if action is not None:
             body["action"] = action
+        body.update(assembly)
         # A denied window refuses HERE, before the wire: the mint failed, so
         # there is no token to narrow with, and asking un-narrowed would answer
         # at the PARENT's full width. ``allowed_fields`` on that answer is what
@@ -1071,6 +1263,9 @@ class AegisClient:
         synthetic: bool | None = None,
         capability: str | None | _Unset = _UNSET,
         action: str | None = None,
+        fragment_tags: list[str] | tuple[str, ...] | None = None,
+        compartment: str | None = None,
+        session_id: str | None = None,
     ) -> BoundaryDecisionView:
         """POST ``/check-boundary`` and return the parsed
         :class:`BoundaryDecisionView`. Reuses the same auth header / base-url /
@@ -1099,6 +1294,18 @@ class AegisClient:
         ``None`` opts out for this call. A deployment that cannot evaluate a
         presented capability refuses with 501 rather than deciding at full
         width, surfaced here as ``aegis.boundary.delegationUnsupported``.
+
+        ``fragment_tags`` / ``compartment`` / ``session_id`` are the OPTIONAL
+        assembly labels: value-free ``prefix:value`` tags derived from the
+        input evidence (at most :data:`FRAGMENT_TAGS_MAX`; ``held:`` /
+        ``advisory:`` are reserved), the compartment the output goes to (an
+        opaque id or ``"public"``; requires ``session_id``), and the id of the
+        assembly candidate the request belongs to. Each is sent top-level only
+        when set — an all-unset call is byte-identical to before — and a
+        malformed value raises :class:`AegisValidationError`
+        (``aegis.boundary.assemblyFieldInvalid``) without sending anything.
+        Tags can only add to what the server derives and accumulates for the
+        session. Full contract: :meth:`_check_boundary_body`.
         """
         body = self._check_boundary_body(
             purpose,
@@ -1114,6 +1321,9 @@ class AegisClient:
             synthetic=synthetic,
             capability=capability,
             action=action,
+            fragment_tags=fragment_tags,
+            compartment=compartment,
+            session_id=session_id,
         )
         resp = self._get_httpx().post("/check-boundary", json=body)
         _ensure_boundary_ok(resp, body.get("capability"))
@@ -1134,10 +1344,16 @@ class AegisClient:
         synthetic: bool | None = None,
         capability: str | None | _Unset = _UNSET,
         action: str | None = None,
+        fragment_tags: list[str] | tuple[str, ...] | None = None,
+        compartment: str | None = None,
+        session_id: str | None = None,
     ) -> Coroutine[Any, Any, BoundaryDecisionView]:
         """Async variant of :meth:`check_boundary` (same enforcement-neutral
-        witness-claim contract for ``attribution`` / ``synthetic``, and the
-        same A-1 ``capability`` attachment / 501 refusal contract).
+        witness-claim contract for ``attribution`` / ``synthetic``, the
+        same A-1 ``capability`` attachment / 501 refusal contract, and the same
+        assembly-label contract for ``fragment_tags`` / ``compartment`` /
+        ``session_id`` — a malformed one raises when you call this, before any
+        coroutine exists).
 
         Deliberately a plain ``def`` returning a coroutine, not an ``async
         def``: the ambient delegation token is read when you CALL this, not
@@ -1164,6 +1380,9 @@ class AegisClient:
             synthetic=synthetic,
             capability=capability,
             action=action,
+            fragment_tags=fragment_tags,
+            compartment=compartment,
+            session_id=session_id,
         )
         return self._acheck_boundary_send(body)
 

@@ -104,6 +104,10 @@ export {
   type CoreDecisionEvidence,
   type CheckBoundaryArgs,
   type AttributionClaim,
+  // Assembly labels (fragmentTags / compartment / sessionId) on the flat wire
+  // of checkBoundary / checkAccess.
+  type AssemblyLabels,
+  FRAGMENT_TAGS_MAX,
   // AI-native `decision` object — typed, fail-closed reader (server-derived
   // fragment_tags / parts / decision_id / ledgered).
   AUTHORITY_OUTCOMES,
