@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-11-29
+
+0.12.0 also ships everything merged to `main` after 0.11.0 that was listed
+under Unreleased until now: the declared `action` on boundary decisions and the
+receipt fields on `BoundaryDecisionView` (#184), the release-workflow privilege
+split (#185), the two breaking MCP proxy changes and the nested scope-leaf fix
+(#197, #199). Read both "Changed (breaking) — MCP proxy" entries below before
+upgrading a proxy deployment.
+
 ### Added — assembly labels on `checkBoundary` / `checkAccess`: `fragmentTags`, `compartment`, `sessionId`
 - `CheckBoundaryArgs` gains `fragmentTags`, `compartment` and `sessionId` (the
   new `AssemblyLabels` interface), and `checkAccess(purpose, scope, toolName,
