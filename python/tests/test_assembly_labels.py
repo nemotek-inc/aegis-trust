@@ -251,7 +251,7 @@ _BAD_TAGS = [
     "comp:acc/A",
     "comp:" + "a" * 65,  # value longer than 64
     "comp:acc_A\n",  # trailing newline must not slip past an anchored match
-    "comp:äcc",  # non-ASCII value
+    "comp:\u00e4cc",  # non-ASCII value
     "held:anything",  # reserved prefix
     "advisory:anything",  # reserved prefix
     "",
@@ -311,7 +311,7 @@ def test_compartment_without_session_id_is_refused():
 
 @pytest.mark.parametrize(
     "bad",
-    ["", "acc A", "comp:acc_A", "acc/A", "a" * 65, "acc_A\n", "äcc", 7],
+    ["", "acc A", "comp:acc_A", "acc/A", "a" * 65, "acc_A\n", "\u00e4cc", 7],
     ids=repr,
 )
 def test_malformed_compartment_is_refused(bad):
@@ -324,7 +324,7 @@ def test_malformed_compartment_is_refused(bad):
 
 
 @pytest.mark.parametrize(
-    "bad", ["", "s" * 129, "s/1", "s 1", "s1\n", "sä1", 1], ids=repr
+    "bad", ["", "s" * 129, "s/1", "s 1", "s1\n", "s\u00e41", 1], ids=repr
 )
 def test_malformed_session_id_is_refused(bad):
     rec = _Recorder(_VIEW_BODY)

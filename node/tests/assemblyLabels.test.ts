@@ -132,7 +132,7 @@ describe("malformed labels are refused before the wire", () => {
     "comp:acc/A",
     "comp:" + "a".repeat(65),
     "comp:acc_A\n",
-    "comp:äcc",
+    "comp:\u00e4cc",
     "held:anything",
     "advisory:anything",
     "",
@@ -186,7 +186,7 @@ describe("malformed labels are refused before the wire", () => {
     expect(rec.raw).toEqual([]);
   });
 
-  it.each(["", "acc A", "comp:acc_A", "acc/A", "a".repeat(65), "acc_A\n", "äcc", 7])(
+  it.each(["", "acc A", "comp:acc_A", "acc/A", "a".repeat(65), "acc_A\n", "\u00e4cc", 7])(
     "compartment %j",
     async (bad) => {
       const rec = record(VIEW);
@@ -203,7 +203,7 @@ describe("malformed labels are refused before the wire", () => {
     },
   );
 
-  it.each(["", "s".repeat(129), "s/1", "s 1", "s1\n", "sä1", 1])("sessionId %j", async (bad) => {
+  it.each(["", "s".repeat(129), "s/1", "s 1", "s1\n", "s\u00e41", 1])("sessionId %j", async (bad) => {
     const rec = record(VIEW);
     const err = await refusal(
       client().checkBoundary({ purpose: "p", scope: [], sessionId: bad as unknown as string }),
