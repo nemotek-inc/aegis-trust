@@ -2,6 +2,53 @@
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-11-29
+
+0.12.0 also ships everything merged to `main` after 0.11.0 that was listed
+under Unreleased until now: the declared `action` on boundary decisions and the
+receipt fields on `BoundaryDecisionView` (#184), the release-workflow privilege
+split (#185), the two breaking MCP proxy changes and the nested scope-leaf fix
+(#197, #199). Read both "Changed (breaking) — MCP proxy" entries below before
+upgrading a proxy deployment.
+
+### Added — assembly labels on `checkBoundary` / `checkAccess`: `fragmentTags`, `compartment`, `sessionId`
+- `CheckBoundaryArgs` gains `fragmentTags`, `compartment` and `sessionId` (the
+  new `AssemblyLabels` interface), and `checkAccess(purpose, scope, toolName,
+  labels)` takes the same three as an optional fourth argument. Python parity:
+  `fragment_tags` / `compartment` / `session_id` on `check_boundary` /
+  `check_access`.
+  - `fragmentTags` — value-free labels the caller derives from the request's
+    input evidence: at most `FRAGMENT_TAGS_MAX` (32), each matching
+    `^[a-z_]+:[A-Za-z0-9._-]{1,64}$`. Vocabulary: `comp:<compartment id>`
+    (opaque ids only, never names), `tier:T0` .. `tier:T3`, `sensitive:<c>`,
+    `brain:<route>`. The `held:` and `advisory:` prefixes are reserved for the
+    server.
+  - `compartment` — the compartment the output of the request goes to (its
+    audience): an opaque compartment id, or `"public"` for the public web. Not
+    sent for internal destinations. Requires `sessionId`.
+  - `sessionId` — the id of the assembly candidate the request belongs to,
+    1-128 of `A-Z a-z 0-9 . _ : -`. Use one id for every request of one
+    candidate; the server scopes it to the authenticated principal.
+- Sent as top-level `fragment_tags` / `compartment` / `session_id` only when
+  set. A call without them sends the same bytes as 0.11.0.
+- The shapes are checked before the wire. A malformed value throws
+  `AegisValidationError` with code `aegis.boundary.assemblyFieldInvalid`;
+  nothing is sent, and the refused value is not echoed in the message.
+- Labels can only add. The server joins the caller's tags with what it derives
+  itself and with what the session has already accumulated, so leaving a tag
+  out does not remove it. Whether an audience may receive the accumulated label
+  is decided by the server.
+- This lands the request-side `sessionId` / `fragmentTags` that 0.11.0
+  deferred, now with `compartment`. They take effect only against an Aegis Core
+  whose flat `check-boundary` / `check-access` wire accepts them; a server that
+  predates them drops them silently and decides without them.
+
+### Security — dependency advisory (lock file only)
+- `node/package-lock.json`: fast-uri 3.1.9 (GHSA-w74x-v6f9-j3xg,
+  GHSA-xhq7-xmqj-769h, GHSA-wjr9-j795-jxcr, GHSA-333x-w4r6-6crp). Transitive
+  development dependency (via ajv); the published package has no runtime
+  dependencies, unchanged.
+
 ### Changed (breaking) — MCP proxy: approved interface only, the proxy's own progress numbers, argument rules
 - **Interface metadata is relayed only as the operator approved it.** `--interface-pins <file>` holds the
   approved (projected) `initialize` and listing entries. An entry the server's projected entry equals is

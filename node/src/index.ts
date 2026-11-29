@@ -104,6 +104,10 @@ export {
   type CoreDecisionEvidence,
   type CheckBoundaryArgs,
   type AttributionClaim,
+  // Assembly labels (fragmentTags / compartment / sessionId) on the flat wire
+  // of checkBoundary / checkAccess.
+  type AssemblyLabels,
+  FRAGMENT_TAGS_MAX,
   // AI-native `decision` object — typed, fail-closed reader (server-derived
   // fragment_tags / parts / decision_id / ledgered).
   AUTHORITY_OUTCOMES,
@@ -147,7 +151,7 @@ export {
   type ShieldHistoryHandle,
 } from "./vitestPlugin.js";
 
-export const VERSION = "0.11.0";
+export const VERSION = "0.12.0";
 
 // Schema version for the audit event format emitted by HistoryStore and
 // the ingest endpoint payload. Bumped when audit record shape changes.

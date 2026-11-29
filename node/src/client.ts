@@ -665,10 +665,122 @@ export interface AttributionClaim {
   readonly on_behalf_of?: ReadonlyArray<string>;
 }
 
+// ── assembly labels on the flat wire: fragmentTags / compartment / sessionId ──
+// Shared by /check-boundary and /check-access (Python parity). All three are
+// OPTIONAL and sent as top-level `fragment_tags` / `compartment` / `session_id`
+// ONLY when set, so a call without them produces a byte-identical body. The
+// server refuses a malformed value with 422 rather than dropping it; the SDK
+// applies the same shape rules here, before the wire, so a value that cannot be
+// accepted fails locally with a coded error and nothing is sent. The SDK checks
+// SHAPE only: what the labels mean is decided server-side, and a caller can only
+// ever add labels, never remove ones the server already holds for the session.
+export interface AssemblyLabels {
+  /**
+   * Value-free labels derived from the request's input evidence: at most
+   * {@link FRAGMENT_TAGS_MAX}, each `prefix:value`
+   * (`^[a-z_]+:[A-Za-z0-9._-]{1,64}$`). `held:` / `advisory:` are reserved for
+   * the server. Vocabulary: `comp:<compartment id>`, `tier:T0`..`tier:T3`,
+   * `sensitive:<c>`, `brain:<route>`.
+   */
+  readonly fragmentTags?: ReadonlyArray<string>;
+  /**
+   * The compartment the OUTPUT of this request goes to (its audience): an
+   * opaque compartment id, or `"public"` for the public web. Not sent for
+   * internal destinations. Requires `sessionId`.
+   */
+  readonly compartment?: string;
+  /**
+   * The id of the assembly candidate this request belongs to (1-128 of
+   * `A-Z a-z 0-9 . _ : -`). Use the same id for every request of one candidate;
+   * the server scopes it to the authenticated principal.
+   */
+  readonly sessionId?: string;
+}
+
+/** Most `fragmentTags` one request may carry. */
+export const FRAGMENT_TAGS_MAX = 32;
+
+const FRAGMENT_TAG_RE = /^[a-z_]+:[A-Za-z0-9._-]{1,64}$/;
+const FRAGMENT_TAG_RESERVED_PREFIXES: ReadonlySet<string> = new Set(["held", "advisory"]);
+// A compartment id becomes the tag `comp:<compartment>` server-side, so it has
+// the shape of a tag value (`public` is the reserved public audience).
+const COMPARTMENT_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const SESSION_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+const ASSEMBLY_FIELD_CODE = "aegis.boundary.assemblyFieldInvalid";
+
+function assemblyFieldError(endpoint: string, detail: string): AegisValidationError {
+  // The offending value is deliberately NOT echoed: tags are value-free labels,
+  // and a malformed one may be exactly the value that should not reach a log.
+  return new AegisValidationError({
+    code: ASSEMBLY_FIELD_CODE,
+    remediation:
+      "Fix the field and retry. fragmentTags: an array of at most "
+      + `${FRAGMENT_TAGS_MAX} strings shaped prefix:value (prefix a-z and _, `
+      + "value 1-64 of A-Z a-z 0-9 . _ -), no held: or advisory: prefix. "
+      + "compartment: 1-64 of A-Z a-z 0-9 . _ - (an opaque id, or public), and "
+      + "only together with sessionId. sessionId: 1-128 of A-Z a-z 0-9 . _ : -.",
+    docs_url: aegisDocsUrl(ASSEMBLY_FIELD_CODE),
+    message: `${endpoint}: ${detail}. Nothing was sent.`,
+  });
+}
+
+// Validate the three labels and return the wire fields to send (only the ones
+// that are set). `$` in a JS RegExp without the `m` flag matches only at the end
+// of input, so a trailing newline cannot slip through.
+function assemblyFields(endpoint: string, labels: AssemblyLabels): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  const { fragmentTags, compartment, sessionId } = labels;
+  if (fragmentTags !== undefined) {
+    if (!Array.isArray(fragmentTags)) {
+      throw assemblyFieldError(endpoint, "fragmentTags must be an array of strings");
+    }
+    if (fragmentTags.length > FRAGMENT_TAGS_MAX) {
+      throw assemblyFieldError(
+        endpoint,
+        `fragmentTags has ${fragmentTags.length} entries; at most ${FRAGMENT_TAGS_MAX} are accepted`,
+      );
+    }
+    fragmentTags.forEach((tag: unknown, i: number) => {
+      if (typeof tag !== "string" || !FRAGMENT_TAG_RE.test(tag)) {
+        throw assemblyFieldError(endpoint, `fragmentTags[${i}] is not shaped prefix:value`);
+      }
+      if (FRAGMENT_TAG_RESERVED_PREFIXES.has(tag.slice(0, tag.indexOf(":")))) {
+        throw assemblyFieldError(
+          endpoint,
+          `fragmentTags[${i}] uses a reserved prefix (held: / advisory: are set by the server)`,
+        );
+      }
+    });
+    out.fragment_tags = [...fragmentTags];
+  }
+  if (compartment !== undefined) {
+    if (typeof compartment !== "string" || !COMPARTMENT_RE.test(compartment)) {
+      throw assemblyFieldError(endpoint, "compartment is not an opaque compartment id or public");
+    }
+    if (sessionId === undefined) {
+      throw assemblyFieldError(
+        endpoint,
+        "compartment requires sessionId (the audience is judged against the session's accumulated label)",
+      );
+    }
+    out.compartment = compartment;
+  }
+  if (sessionId !== undefined) {
+    if (typeof sessionId !== "string" || !SESSION_ID_RE.test(sessionId)) {
+      throw assemblyFieldError(endpoint, "sessionId is not 1-128 of A-Z a-z 0-9 . _ : -");
+    }
+    out.session_id = sessionId;
+  }
+  return out;
+}
+
 // Request to POST /check-boundary. `purpose` + `scope` are required; the rest
 // are optional. The authenticated principal is the JWT subject server-side and
-// is NEVER sent in the body.
-export interface CheckBoundaryArgs {
+// is NEVER sent in the body. `fragmentTags` / `compartment` / `sessionId` are
+// the assembly labels (see AssemblyLabels): top-level, only when set, shape-
+// checked before the wire. A server whose flat wire predates them drops them
+// silently and decides without them.
+export interface CheckBoundaryArgs extends AssemblyLabels {
   readonly purpose: string;
   readonly scope: ReadonlyArray<string>;
   readonly destination?: string;
@@ -926,7 +1038,9 @@ export class AegisClient {
     purpose: string,
     scope: ReadonlyArray<string>,
     toolName: string,
+    labels: AssemblyLabels = {},
   ): Record<string, unknown> {
+    const assembly = assemblyFields("check-access", labels);
     // `tool_name` is a REQUIRED (non-Option) field on the gateway's
     // CheckAccessRequest (aegis_gateway rest.rs). Omitting it makes the gateway
     // reject the body with 422 → fail-closed deny on EVERY FULL authorize, so
@@ -942,16 +1056,22 @@ export class AegisClient {
     if (scope.length === 1) {
       body.scope = scope[0];
     }
+    Object.assign(body, assembly);
     return body;
   }
 
+  // `labels` carries the optional assembly labels (fragmentTags / compartment /
+  // sessionId): top-level, only when set (an omitted or empty object leaves the
+  // body byte-identical), and a malformed one throws AegisValidationError
+  // (`aegis.boundary.assemblyFieldInvalid`) without sending anything.
   async checkAccess(
     purpose: string,
     scope: ReadonlyArray<string>,
     toolName: string = "shielded_call",
+    labels: AssemblyLabels = {},
   ): Promise<{ allowed: boolean } & Record<string, unknown>> {
     const resp = await this.req("POST", "/check-access", {
-      body: AegisClient.checkAccessBody(purpose, scope, toolName),
+      body: AegisClient.checkAccessBody(purpose, scope, toolName, labels),
     });
     if (!resp.ok) throw httpError("check-access", resp.status);
     return (await resp.json()) as { allowed: boolean };
@@ -965,6 +1085,10 @@ export class AegisClient {
   // subject is the authoritative principal server-side — agentId is advisory
   // and the principal is never sent.
   async checkBoundary(args: CheckBoundaryArgs): Promise<BoundaryDecisionView> {
+    // Shape-checked first: a malformed label throws before anything is built.
+    // This runs in the synchronous prefix of the async function, so the
+    // returned promise rejects without a request having been made.
+    const assembly = assemblyFields("check-boundary", args);
     const body: Record<string, unknown> = {
       purpose: args.purpose,
       scope: [...args.scope],
@@ -983,6 +1107,7 @@ export class AegisClient {
     if (args.attribution !== undefined) body.attribution = args.attribution;
     if (args.synthetic !== undefined) body.synthetic = args.synthetic;
     if (args.action !== undefined) body.action = args.action;
+    Object.assign(body, assembly);
     // A-1 delegation. A denied window refuses HERE, before the wire: the mint
     // failed, so there is no token to narrow with, and asking un-narrowed
     // would answer at the PARENT's full width. `allowed_fields` on that answer
